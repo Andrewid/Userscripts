@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name        BFF.fm Seek & Chapter Bar
 // @namespace   local.bff.fm.player
-// @version     1.6
-// @description Jump to extracted playlist track timestamps via delta skip math on BFF.fm
-// @match       *://*.bff.fm/*
+// @version     1.7.1
+// @description Jump to extracted playlist track timestamps via delta skip math on BFF.fm community radio
+// @match       *://www.bff.fm/broadcasts/*
+// @match       *://bff.fm/broadcasts/*
 // @grant       none
 // @license     AGPL-3.0-or-later
 // @copyright   2026, Drubuntu (https://openuserjs.org/users/Drubuntu)
@@ -50,6 +51,69 @@
   let isBarVisible = true;
   let hasUserStartedOrMoved = false;
   let observerDebounceTimer = null;
+
+  let activeStreamKey = '';
+  let lockedChapters = [];
+  let lockedBroadcastKey = '';
+
+  function getBroadcastKeyFromHref(href) {
+    if (!href) return '';
+    try {
+      const url = new URL(href, location.origin);
+      const match = url.pathname.match(/\/broadcasts\/([^/?#]+)/i);
+      return match ? match[1] : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function getPageBroadcastKey() {
+    return getBroadcastKeyFromHref(location.href);
+  }
+
+  function getPlayingArchiveKey() {
+    const archiveLink = document.querySelector(
+      '.MusicPlayer-archiveMode .SourceInfo-sourceTitle[href], .MusicPlayer-archiveMode a[href*="/broadcasts/"]'
+    );
+    return getBroadcastKeyFromHref(archiveLink ? archiveLink.getAttribute('href') : '');
+  }
+
+  function hasActiveAudioStream() {
+    const hasArchiveCaption = Boolean(
+      document.querySelector('.MusicPlayer-archiveMode .SourceInfo-caption')?.textContent?.trim()
+    );
+    const hasArchiveControls = Boolean(
+      document.querySelector('.AdvancedPlaybackControls.is-playingArchive')
+    );
+    const hasPlayingPlayerBar = Boolean(
+      document.querySelector('.MusicPlayer-activePlayerBar.is-playing, .MusicPlayer-playButton.is-playing')
+    );
+    const audio = document.querySelector('audio');
+    const hasSrc = Boolean(audio && (audio.currentSrc || audio.src));
+    return hasSrc || hasPlayingPlayerBar || hasArchiveControls || (hasArchiveCaption && Boolean(getPlayingArchiveKey()));
+  }
+
+  function getPlayBroadcastButton() {
+    return (
+      document.querySelector('.ProfileHeader-appendedContent button') ||
+      document.querySelector('.PageAudioPlayer-playButton')
+    );
+  }
+
+  function teardownUI() {
+    for (const oldBar of document.querySelectorAll('#bff-custom-seek-bar')) {
+      oldBar.remove();
+    }
+    const toggleBtn = getCachedNode('toggleBtn', '#bff-seek-toggle-btn');
+    if (toggleBtn) toggleBtn.remove();
+    domCache.bar = null;
+    domCache.clock = null;
+    domCache.toggleBtn = null;
+    chapterEntries = [];
+    chapterSignature = '';
+    lastRenderedClock = '';
+    lastPlayerHeight = -1;
+  }
 
   function getCachedNode(key, selector) {
     const cached = domCache[key];
@@ -107,7 +171,6 @@
     const matches = [...rawText.matchAll(/(\d{1,2}:)?\d{1,2}:\d{2}/g)]
       .map((m) => parseTimestampToSeconds(m[0]))
       .filter((n) => n !== null);
-
     return {
       hasCaption: Boolean(rawText),
       currentSeconds: matches[0] ?? null,
@@ -120,7 +183,9 @@
     if (audio && !audio.paused && !audio.ended) {
       return true;
     }
-    const playBtn = document.querySelector('.MusicPlayer-activePlayerBar .MusicPlayer-playButton, .MusicPlayer-activePlayerBar button[aria-label*="Pause" i]');
+    const playBtn = document.querySelector(
+      '.MusicPlayer-activePlayerBar .MusicPlayer-playButton, .MusicPlayer-activePlayerBar button[aria-label*="Pause" i]'
+    );
     const label = ((playBtn?.getAttribute('aria-label') || '') + ' ' + (playBtn?.textContent || '')).toLowerCase();
     return label.includes('pause');
   }
@@ -160,7 +225,6 @@
       clearInterval(window.__bffSeekStepTimer);
       window.__bffSeekStepTimer = null;
     }
-
     const { currentSeconds: startNow } = getCaptionTimes();
     if (startNow !== null) {
       const initialDelta = targetSeconds - startNow;
@@ -168,7 +232,6 @@
         seekBy(initialDelta);
       }
     }
-
     let ticks = 0;
     window.__bffSeekStepTimer = setInterval(() => {
       ticks += 1;
@@ -180,50 +243,58 @@
         }
         return;
       }
-
       const diff = targetSeconds - cur;
       if (Math.abs(diff) <= 15 || ticks >= 25) {
         clearInterval(window.__bffSeekStepTimer);
         window.__bffSeekStepTimer = null;
         return;
       }
-
       clickSkipStep(diff);
     }, 140);
   }
 
-  function bindPlaylistTimestamps() {
-    const items = [...document.querySelectorAll('li.Tracklisting-listItem, ol li, .Playlist-item, [itemtype*="MusicRecording"]')].filter(
-      (el) => !el.closest('#bff-custom-seek-bar')
-    );
+  function extractPlaylistChapters(allowClickBinding) {
+    const pageKey = getPageBroadcastKey();
+    const items = [
+      ...document.querySelectorAll('li.Tracklisting-listItem, ol li, .Playlist-item, [itemtype*="MusicRecording"]')
+    ].filter((el) => !el.closest('#bff-custom-seek-bar'));
 
     const chapters = [];
     for (const item of items) {
       const timeEl = item.querySelector('time.TracklistItem-timestamp, time');
       if (!timeEl) continue;
-
       const seconds = parseTimestampToSeconds(timeEl.textContent);
       if (seconds === null) continue;
 
-      if (!timeEl.dataset.bffSeekBound) {
-        timeEl.dataset.bffSeekBound = '1';
-        timeEl.dataset.bffHover = '0';
+      if (allowClickBinding) {
         timeEl.style.cursor = 'pointer';
         timeEl.style.textUnderlineOffset = '2px';
         timeEl.title = `Jump to ${formatHms(seconds)}`;
-        timeEl.addEventListener('mouseenter', () => {
-          timeEl.dataset.bffHover = '1';
-          applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', true);
-        });
-        timeEl.addEventListener('mouseleave', () => {
+        if (timeEl.dataset.bffSeekBound !== '1') {
+          timeEl.dataset.bffSeekBound = '1';
           timeEl.dataset.bffHover = '0';
-          applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', false);
-        });
-        timeEl.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          seekToViaDelta(seconds);
-        });
+          timeEl.addEventListener('mouseenter', () => {
+            timeEl.dataset.bffHover = '1';
+            applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', true);
+          });
+          timeEl.addEventListener('mouseleave', () => {
+            timeEl.dataset.bffHover = '0';
+            applyTimestampVisualState(timeEl, timeEl.dataset.bffActive === '1', false);
+          });
+          timeEl.addEventListener('click', (e) => {
+            const currentPlayingKey = getPlayingArchiveKey() || activeStreamKey;
+            if (currentPlayingKey && pageKey && currentPlayingKey !== pageKey) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            seekToViaDelta(seconds);
+          });
+        }
+      } else {
+        timeEl.style.cursor = '';
+        timeEl.style.textUnderlineOffset = '';
+        timeEl.title = '';
       }
 
       const titleLink = item.querySelector('.TracklistItem-title a, [itemprop="recordingOf"] a, strong a, strong');
@@ -231,42 +302,52 @@
       const title = titleLink ? titleLink.textContent.trim() : '';
       const artist = artistLink ? artistLink.textContent.trim() : '';
       const label = artist && title ? `${title} — ${artist}` : (title || artist || formatHms(seconds));
-
       chapters.push({
         item,
         timeEl,
         seconds,
         hms: formatHms(seconds),
-        label
+        label,
+        broadcastKey: pageKey
       });
     }
     return chapters;
+  }
+
+  function bindPlayBroadcastHook() {
+    const playBtn = getPlayBroadcastButton();
+    if (!playBtn || playBtn.dataset.bffPlayHooked === '1') return;
+    playBtn.dataset.bffPlayHooked = '1';
+    playBtn.addEventListener('click', () => {
+      const pageKey = getPageBroadcastKey();
+      if (!pageKey) return;
+      activeStreamKey = pageKey;
+      lockedBroadcastKey = pageKey;
+      lockedChapters = extractPlaylistChapters(true);
+      chapterSignature = '';
+      buildBar();
+    }, { capture: true });
   }
 
   function syncLayoutPositions(force = false) {
     const playerBar = getCachedNode('playerBar', '.MusicPlayer-activePlayerBar');
     const bar = getCachedNode('bar', '#bff-custom-seek-bar');
     const toggleBtn = getCachedNode('toggleBtn', '#bff-seek-toggle-btn');
-
     const playerRect = playerBar ? playerBar.getBoundingClientRect() : null;
     const playerHeight = playerRect && playerRect.height > 0 ? Math.round(playerRect.height) : 0;
     const heightChanged = force || playerHeight !== lastPlayerHeight;
     lastPlayerHeight = playerHeight;
-
     if (bar && heightChanged) {
       bar.style.bottom = `${playerHeight > 0 ? playerHeight + 16 : 84}px`;
     }
-
     if (!toggleBtn) return;
     if (!heightChanged && toggleBtn.style.left && toggleBtn.style.top) return;
-
     const btnSize = 28;
     const playTarget =
       document.querySelector('.MusicPlayer-activePlayerBar .ProgressPlayButton-progressRing') ||
       document.querySelector('.MusicPlayer-activePlayerBar .MusicPlayer-playButton.ProgressPlayButton') ||
       document.querySelector('.MusicPlayer-activePlayerBar .MusicPlayer-playButton') ||
       playerBar;
-
     if (playTarget) {
       const playRect = playTarget.getBoundingClientRect();
       if (playRect.width > 0 && playRect.height > 0) {
@@ -278,7 +359,6 @@
         return;
       }
     }
-
     toggleBtn.style.left = '12px';
     toggleBtn.style.bottom = '84px';
     toggleBtn.style.top = 'auto';
@@ -340,24 +420,19 @@
 
   function updateTrackProgress() {
     if (document.hidden) return;
-
     const { hasCaption, currentSeconds, totalSeconds } = getCaptionTimes();
     const playingOrMoved = isArchivePlaying() || hasUserStartedOrMoved || (currentSeconds !== null && currentSeconds > 0);
-
     const formattedCurrent = currentSeconds !== null ? formatHms(currentSeconds) : '00:00:00';
     const formattedTotal = totalSeconds !== null ? formatHms(totalSeconds) : null;
     const nextClockText = (currentSeconds !== null || hasCaption)
       ? (formattedTotal ? `${formattedCurrent} / ${formattedTotal}` : formattedCurrent)
       : 'Ready';
-
     const clock = getCachedNode('clock', '#bff-seek-clock');
     if (clock && nextClockText !== lastRenderedClock) {
       lastRenderedClock = nextClockText;
       clock.textContent = nextClockText;
     }
-
     if (!chapterEntries.length) return;
-
     let activeIndex = -1;
     if (playingOrMoved && currentSeconds !== null) {
       for (let i = 0; i < chapterEntries.length; i++) {
@@ -368,14 +443,12 @@
         }
       }
     }
-
     for (let i = 0; i < chapterEntries.length; i++) {
       const entry = chapterEntries[i];
       const nextStart = i + 1 < chapterEntries.length
         ? chapterEntries[i + 1].seconds
         : (totalSeconds && totalSeconds > entry.seconds ? totalSeconds : entry.seconds + 600);
       const span = Math.max(1, nextStart - entry.seconds);
-
       let pct = 0;
       if (playingOrMoved && currentSeconds !== null) {
         if (currentSeconds >= nextStart && i < chapterEntries.length - 1) {
@@ -384,7 +457,6 @@
           pct = Math.max(0, Math.min(100, ((currentSeconds - entry.seconds) / span) * 100));
         }
       }
-
       const roundedPct = Math.round(pct);
       const isActive = i === activeIndex;
       const stateKey = `${isActive ? 1 : 0}:${roundedPct}`;
@@ -392,13 +464,11 @@
         entry.btn.dataset.bffState = stateKey;
         const fillColor = isActive ? 'rgba(99, 102, 241, 0.45)' : 'rgba(75, 85, 99, 0.35)';
         const baseBg = isActive ? '#1e1b4b' : '#23242a';
-
         entry.btn.style.background = `linear-gradient(90deg, ${fillColor} ${pct.toFixed(1)}%, ${baseBg} ${pct.toFixed(1)}%)`;
         entry.btn.style.borderColor = isActive ? '#818cf8' : '#454a56';
         entry.btn.style.color = isActive ? '#ffffff' : '#f3f4f6';
         entry.btn.style.fontWeight = isActive ? '600' : '400';
       }
-
       if (entry.timeEl) {
         entry.timeEl.dataset.bffActive = isActive ? '1' : '0';
         applyTimestampVisualState(entry.timeEl, isActive, entry.timeEl.dataset.bffHover === '1');
@@ -427,17 +497,43 @@
   }
 
   function buildBar() {
-    const chapters = bindPlaylistTimestamps();
+    bindPlayBroadcastHook();
+
+    if (!hasActiveAudioStream()) {
+      teardownUI();
+      return;
+    }
+
+    const pageKey = getPageBroadcastKey();
+    const playingKey = getPlayingArchiveKey();
+    const streamMatchesPage = Boolean(pageKey && (playingKey === pageKey || (!playingKey && activeStreamKey === pageKey)));
+
+    if (playingKey && playingKey !== activeStreamKey) {
+      activeStreamKey = playingKey;
+    }
+
+    if (streamMatchesPage && lockedBroadcastKey !== pageKey) {
+      const freshChapters = extractPlaylistChapters(true);
+      if (freshChapters.length > 0) {
+        lockedChapters = freshChapters;
+        lockedBroadcastKey = pageKey;
+        chapterSignature = '';
+      }
+    } else if (!streamMatchesPage) {
+      extractPlaylistChapters(false);
+    }
+
+    const chapters = lockedChapters;
     ensureToggleButton();
 
-    const nextSignature = chapters.map((c) => `${c.seconds}|${c.label}`).join('||');
+    const nextSignature = `${lockedBroadcastKey}::` + chapters.map((c) => `${c.seconds}|${c.label}`).join('||');
     if (getCachedNode('bar', '#bff-custom-seek-bar') && nextSignature === chapterSignature) {
       syncLayoutPositions(true);
       updateTrackProgress();
       return;
     }
-
     chapterSignature = nextSignature;
+
     for (const oldBar of document.querySelectorAll('#bff-custom-seek-bar')) {
       oldBar.remove();
     }
@@ -451,7 +547,7 @@
     bar.id = 'bff-custom-seek-bar';
     bar.style.cssText = [
       'position:fixed',
-      'left:12px',
+      'left:44px',
       'right:12px',
       'bottom:84px',
       'z-index:99999',
@@ -523,7 +619,6 @@
         break;
       }
     });
-
     observer.observe(document.body, { childList: true, subtree: true });
     window.__bffSeekObserver = observer;
   }
